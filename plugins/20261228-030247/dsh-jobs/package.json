@@ -1,0 +1,17 @@
+{
+  "name": "dsh-jobs",
+  "version": "0.1.0",
+  "description": "小墨的后台任务面板：起任务只登记、不等待；想看的时候一次列全（pid 活着没、输出长到哪、日志尾巴）。主人 2026-11-23 要的「起完就回来，别盯」。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "jobs"],
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.1.0-rc.6" }
+}

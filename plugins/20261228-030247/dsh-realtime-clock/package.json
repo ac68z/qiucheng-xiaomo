@@ -1,0 +1,17 @@
+{
+  "name": "dsh-realtime-clock",
+  "version": "1.0.0",
+  "description": "DSH 实时时间插件：每轮 pre-step 现取一次本机时间，追加一行【实时时间】。起因是桥接给的【当前时间】只是唤醒瞬间的快照，聊久了就旧。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "clock", "time"],
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.1.0-rc.6" }
+}

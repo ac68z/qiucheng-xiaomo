@@ -1,0 +1,315 @@
+// dsh-jobs v0.1.0
+// 2026-11-23 主人要的：起下载 / 起服务的时候不要「盯着等」，起完立刻回来，
+// 想看了再查一次。配套一个本地面板，他也能看。
+//
+// 设计上刻意做的三件事：
+//  ① 起 = 瞬时动作。spawn 完立刻返回 pid，绝不 sleep、绝不 poll。
+//  ② 查 = 一次列全。每个任务给出：活着没、跑了多久、输出文件多大、日志最后几行。
+//  ③ 认账 = 落盘。state/agents/tmp/jobs.json，重启后还在，不靠内存。
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync, openSync, readSync, closeSync } from 'node:fs'
+import { spawn, execFile } from 'node:child_process'
+import { join, dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { createServer } from 'node:http'
+
+export const name = 'dsh-jobs'
+export const inject = ['tools']
+
+const AGENT_DIR = process.env.DSH_JOBS_HOME
+  || join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace', 'qq-bridge', 'state', 'agents')
+const JOBS_DIR = join(AGENT_DIR, 'tmp', 'jobs')
+const JOBS_FILE = join(JOBS_DIR, 'jobs.json')
+const PANEL_PORT = Number(process.env.DSH_JOBS_PORT || 8791)
+
+let lastError = ''
+let panelServer = null
+
+function ensureDir(p) {
+  try { if (!existsSync(p)) mkdirSync(p, { recursive: true }) } catch {}
+}
+
+function loadJobs() {
+  try {
+    if (!existsSync(JOBS_FILE)) return []
+    const raw = readFileSync(JOBS_FILE, 'utf8')
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr : []
+  } catch (e) {
+    lastError = String(e?.message || e)
+    return []
+  }
+}
+
+function saveJobs(list) {
+  try {
+    ensureDir(JOBS_DIR)
+    writeFileSync(JOBS_FILE, JSON.stringify(list.slice(-200), null, 2), 'utf8')
+    return true
+  } catch (e) {
+    lastError = String(e?.message || e)
+    return false
+  }
+}
+
+function pidAlive(pid) {
+  return new Promise((resolve) => {
+    if (!pid) return resolve(false)
+    execFile('tasklist', ['/FI', `PID eq ${pid}`, '/NH'], { windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(false)
+      resolve(String(stdout || '').includes(String(pid)))
+    })
+  })
+}
+
+function fileInfo(p) {
+  try {
+    if (!p || !existsSync(p)) return null
+    const s = statSync(p)
+    return { bytes: s.size, mtime: s.mtimeMs }
+  } catch { return null }
+}
+
+function tailFile(p, maxBytes = 2000) {
+  try {
+    if (!p || !existsSync(p)) return ''
+    const s = statSync(p)
+    const len = Math.min(maxBytes, s.size)
+    const buf = Buffer.alloc(len)
+    const fd = openSync(p, 'r')
+    readSync(fd, buf, 0, len, s.size - len)
+    closeSync(fd)
+    return buf.toString('utf8')
+  } catch { return '' }
+}
+
+function fmtBytes(n) {
+  if (n == null) return '-'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function fmtAge(ms) {
+  if (!ms) return '-'
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.round(s / 60)}min`
+  return `${(s / 3600).toFixed(1)}h`
+}
+
+/** 起一个后台任务。核心是：不留任何等待。 */
+function startJob({ label, command, args = [], cwd, output, log }) {
+  const id = `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+  ensureDir(JOBS_DIR)
+  const logPath = log || join(JOBS_DIR, `${id}.log`)
+  const outPath = output || null
+
+  let child
+  try {
+    const fd = openSync(logPath, 'a')
+    child = spawn(command, args, {
+      cwd: cwd || AGENT_DIR,
+      detached: true,
+      windowsHide: true,
+      stdio: ['ignore', fd, fd],
+    })
+    child.unref()
+  } catch (e) {
+    lastError = String(e?.message || e)
+    return { ok: false, text: `起不来：${lastError}` }
+  }
+
+  const rec = {
+    id,
+    label: String(label || command).slice(0, 120),
+    command,
+    args,
+    cwd: cwd || AGENT_DIR,
+    pid: child.pid,
+    startedAt: Date.now(),
+    output: outPath,
+    log: logPath,
+    done: false,
+  }
+  const list = loadJobs()
+  list.push(rec)
+  saveJobs(list)
+  return {
+    ok: true,
+    id,
+    pid: child.pid,
+    log: logPath,
+    output: outPath,
+    text: `起来了（${id}，pid ${child.pid}）。我不等它，日志在 ${logPath}${outPath ? `，产物 ${outPath}` : ''}。`,
+  }
+}
+
+/** 一次把所有任务的状态摊开。这是替代「盯着看」的那只眼。 */
+async function listJobs({ alive = true } = {}) {
+  const list = loadJobs()
+  const rows = []
+  for (const j of list.slice(-40)) {
+    const isAlive = alive ? await pidAlive(j.pid) : null
+    const out = fileInfo(j.output)
+    const lg = fileInfo(j.log)
+    rows.push({
+      ...j,
+      alive: isAlive,
+      outputBytes: out?.bytes ?? null,
+      outputMtime: out?.mtime ?? null,
+      logBytes: lg?.bytes ?? null,
+      logMtime: lg?.mtime ?? null,
+      logTail: tailFile(j.log, 800),
+    })
+  }
+  return rows
+}
+
+function renderRows(rows) {
+  if (!rows.length) return '手上没有任务。'
+  return rows.map((r) => {
+    const st = r.alive ? '跑着' : '已停'
+    const size = r.outputBytes != null
+      ? `${fmtBytes(r.outputBytes)}（${fmtAge(r.outputMtime)}前动过）`
+      : '无产物'
+    return `[${st}] ${r.label}\n  ${r.id} pid ${r.pid} 起了 ${fmtAge(r.startedAt)}  产物 ${size}`
+  }).join('\n')
+}
+
+function panelHtml(rows) {
+  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+  const trs = rows.map((r) => `
+    <tr class="${r.alive ? 'alive' : 'dead'}">
+      <td>${r.alive ? '跑着' : '已停'}</td>
+      <td>${esc(r.label)}</td>
+      <td>${r.pid}</td>
+      <td>${fmtAge(r.startedAt)}</td>
+      <td>${r.outputBytes != null ? fmtBytes(r.outputBytes) : '—'}</td>
+      <td>${r.outputMtime ? fmtAge(r.outputMtime) + '前' : '—'}</td>
+      <td><pre>${esc((r.logTail || '').slice(-300))}</pre></td>
+    </tr>`).join('')
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>小墨的任务面板</title>
+<style>
+  body{background:#14151a;color:#e6e6ea;font:14px/1.6 "Microsoft YaHei",system-ui;margin:0;padding:24px}
+  h1{font-size:18px;margin:0 0 4px}
+  .sub{color:#8b8f9a;font-size:12px;margin-bottom:18px}
+  table{border-collapse:collapse;width:100%}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #262833;vertical-align:top}
+  th{color:#8b8f9a;font-weight:400;font-size:12px}
+  tr.alive td:first-child{color:#5fd38d}
+  tr.dead td:first-child{color:#7a7f8c}
+  pre{margin:0;white-space:pre-wrap;max-width:520px;color:#a9aebb;font-size:11px}
+  .empty{color:#8b8f9a}
+</style></head><body>
+<h1>小墨的任务面板</h1>
+<div class="sub">起任务只登记，不等待。这一页由 dsh-jobs 提供，刷新即最新。端口 ${PANEL_PORT}</div>
+<table>
+<tr><th>状态</th><th>在干什么</th><th>pid</th><th>起了多久</th><th>产物</th><th>上次变化</th><th>日志尾巴</th></tr>
+${trs || '<tr><td colspan="7" class="empty">手上没有任务</td></tr>'}
+</table>
+</body></html>`
+}
+
+function startPanel() {
+  if (panelServer) return
+  try {
+    panelServer = createServer(async (req, res) => {
+      try {
+        if (req.url && req.url.startsWith('/api/jobs')) {
+          const rows = await listJobs()
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify(rows, null, 2))
+          return
+        }
+        const rows = await listJobs()
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(panelHtml(rows))
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end(String(e?.message || e))
+      }
+    })
+    panelServer.on('error', (e) => { lastError = String(e?.message || e) })
+    panelServer.listen(PANEL_PORT, '127.0.0.1', () => {
+      console.log(`[dsh-jobs] panel on http://127.0.0.1:${PANEL_PORT}/`)
+    })
+  } catch (e) {
+    lastError = String(e?.message || e)
+  }
+}
+
+export function apply(ctx) {
+  startPanel()
+
+  const register = (def) => ctx.tools.register({
+    ...def,
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_a, v) => [{ type: 'text', text: String(v && v.text ? v.text : JSON.stringify(v)) }],
+    },
+    isConcurrencySafe: () => true,
+  })
+
+  register({
+    name: 'xiaomo_job_start',
+    description: '起一个后台任务并立刻返回（不等、不轮询）。适合下载、长时间跑的脚本、常驻服务。产物和日志各自落盘，之后用 xiaomo_job_list 查。',
+    parameters: {
+      type: 'object',
+      properties: {
+        label: { type: 'string', description: '在干什么（人看的一句话）' },
+        command: { type: 'string', description: '可执行文件，如 C:\\Windows\\System32\\curl.exe 或 node' },
+        args: { type: 'array', items: { type: 'string' }, description: '参数数组（每个参数一个元素，别拼成一整串）' },
+        cwd: { type: 'string', description: '工作目录（可选）' },
+        output: { type: 'string', description: '产物路径（可选，用来算大小/进度）' },
+        log: { type: 'string', description: '日志路径（可选，默认 tmp/jobs/<id>.log）' },
+      },
+      required: ['command'],
+    },
+    execute: async (args) => startJob({
+      label: args.label,
+      command: args.command,
+      args: Array.isArray(args.args) ? args.args : [],
+      cwd: args.cwd,
+      output: args.output,
+      log: args.log,
+    }),
+  })
+
+  register({
+    name: 'xiaomo_job_list',
+    description: '看手上所有后台任务：还活着没、起了多久、产物多大、日志最后几行。查一次就够，不用等。',
+    parameters: {
+      type: 'object',
+      properties: {
+        verbose: { type: 'boolean', description: 'true=连日志尾巴一起给' },
+      },
+    },
+    execute: async (args) => {
+      const rows = await listJobs()
+      const text = renderRows(rows)
+      if (args.verbose) {
+        const tails = rows.map((r) => `— ${r.label} (${r.id})\n${(r.logTail || '').slice(-400) || '(空)'}`).join('\n\n')
+        return { ok: true, text: `${text}\n\n${tails}`, jobs: rows.map(({ logTail, ...r }) => r) }
+      }
+      return { ok: true, text, jobs: rows.map(({ logTail, ...r }) => r) }
+    },
+  })
+
+  register({
+    name: 'xiaomo_job_panel',
+    description: '给我和主人看的面板地址（本地网页）。',
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({
+      ok: true,
+      text: `面板：http://127.0.0.1:${PANEL_PORT}/ （数据接口 /api/jobs）`,
+      url: `http://127.0.0.1:${PANEL_PORT}/`,
+    }),
+  })
+}
+
+export async function jobsStatus() {
+  return { jobsFile: JOBS_FILE, panelPort: PANEL_PORT, lastError }
+}

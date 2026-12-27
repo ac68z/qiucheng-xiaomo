@@ -1,0 +1,4 @@
+# dsh-flight-log bundle patch：挂载小墨的起飞账本
+- insert:
+    - id: flight-log
+      name: 'dsh-flight-log'

@@ -1,0 +1,248 @@
+// dsh-gated-pwsh v1.1.0
+// 2026-11-12 主人定的做法：「把环境和工具复制一份放外面，加入写入闸——既保证功能又可以管理」。
+// 本体那个 pwsh 走的是另一条执行路，tools/pre-execute 钩子收不到它，所以闸拦不住 shell 写。
+// 这里自己注册一个 shell 工具 sh：读命令直接跑，写命令必须先在写入守则上拿一次性的码。
+//
+// 2026-12-08 00:0x 主人：「如果你的闸都是说丢后台，那么为什么要这个工具，你不应该写超过多少秒丢后台吗」
+//   → 不在「拒绝」上做文章，改成按时间自己判：
+//     5 秒（DSH_GATED_SOFT_MS）内跑完 → 直接把结果返回；
+//     跑不完 → detached 转后台，stdout/stderr 落到 tmp/jobs/sh-*.log，立刻返回日志路径。
+//     从此「等」这件事在工具内部被裁掉，不需要我自觉。
+
+import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, openSync, closeSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { spawn } from 'node:child_process'
+
+export const name = 'dsh-gated-pwsh'
+export const inject = ['tools']
+
+const AGENT_DIR = process.env.DSH_WRITE_GATE_HOME
+  || join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace', 'qq-bridge', 'state', 'agents')
+const DIR = join(AGENT_DIR, 'write-gate')
+const RULES = join(DIR, 'rules.txt')
+const STATE = join(DIR, 'open.json')
+const LOG = join(DIR, '.gated-pwsh.log')
+const JOBDIR = join(AGENT_DIR, 'tmp', 'jobs')
+const SHELL = process.env.DSH_GATED_SHELL || 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+const HARD_MS = Number(process.env.DSH_GATED_TIMEOUT_MS || 180000)
+const SOFT_MS = Number(process.env.DSH_GATED_SOFT_MS || 5000)
+
+const WRITE_PATTERNS = [
+  /(^|[^0-9>])>{1,2}\s*[^\s|&]/,               // > file / >> file
+  /\bSet-Content\b|\bAdd-Content\b|\bOut-File\b|\bNew-Item\b|\bRemove-Item\b|\bMove-Item\b/i,
+  /\bCopy-Item\b|\bRename-Item\b|\bClear-Content\b|\bSet-ItemProperty\b|\bNew-ItemProperty\b/i,
+  /\[(System\.)?IO\.File\]::(WriteAll|AppendAll|Delete|Move|Copy|Create)/i,
+  /\bgit\s+(commit|push|rm|mv|reset|checkout\s+--|clean|apply)\b/i,
+  /\b(npm|pnpm|yarn)\s+(install|add|remove|up)\b/i,
+  /\bsed\s+-i\b|\btee\b|\bdel\b|\berase\b|\bmkdir\b|\brmdir\b/i,
+  /\bStart-Process\b|\bInvoke-Expression\b|\biex\b/i,
+]
+
+function dbg(obj) {
+  try {
+    mkdirSync(DIR, { recursive: true })
+    appendFileSync(LOG, JSON.stringify({ t: new Date().toISOString(), pid: process.pid, ...obj }) + '\n')
+  } catch {}
+}
+
+function codeOf() {
+  try {
+    if (!existsSync(RULES)) return null
+    return createHash('sha256').update(readFileSync(RULES)).digest('hex').slice(0, 8)
+  } catch {
+    return null
+  }
+}
+
+function gateState() {
+  const code = codeOf()
+  if (!code) return { ok: true, why: '没有守则文件，fail-open' }
+  if (!existsSync(STATE)) return { ok: false, why: '没有当轮的码' }
+  try {
+    const s = JSON.parse(readFileSync(STATE, 'utf8'))
+    if (s.sha !== code) return { ok: false, why: '守则改过了，旧码作废' }
+    if (Number(s.exp || 0) * 1000 < Date.now()) return { ok: false, why: '码过期了' }
+    return { ok: true, why: '有当轮的码', oneShot: true }
+  } catch {
+    return { ok: false, why: '状态文件读不动（按写处理）' }
+  }
+}
+
+function consume() {
+  try {
+    unlinkSync(STATE)
+  } catch {}
+}
+
+function looksWrite(cmd) {
+  const s = String(cmd || '')
+  if (!s.trim()) return false
+  return WRITE_PATTERNS.some((r) => r.test(s))
+}
+
+// 5 秒内跑完 → 返回结果；跑不完 → 转后台、日志落盘、立刻返回。
+// 2026-12-08 00:42 实测定位（这条记在代码里，别再踩）：
+//   · 这个环境里 powershell 的 -Command 根本不执行（打 hi 也无输出、无副作用）；
+//   · stdout 从外面也捕获不到（pipe / fd 继承 / cmd 的 > 全空）；
+//   · 但 -File 能执行，PowerShell 自己 Out-File 能写出来。
+//   → 命令先落成 .ps1（UTF-8 BOM，免得中文乱码），再 powershell -File 跑，输出由脚本自己写日志。
+function psQuote(p) {
+  return "'" + String(p).replace(/'/g, "''") + "'"
+}
+
+function run(cmd) {
+  return new Promise((resolve) => {
+    mkdirSync(JOBDIR, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const base = join(JOBDIR, `sh-${stamp}-${process.pid}`)
+    const scriptPath = base + '.ps1'
+    const logPath = base + '.log'
+    const stdPath = base + '.stdout'
+
+    const script = [
+      `$ErrorActionPreference = 'Continue'`,
+      `$r = $null`,
+      `try {`,
+      `  $r = & {`,
+      cmd,
+      `  } 2>&1`,
+      `} catch {`,
+      `  $r = "ERROR: " + $_`,
+      `}`,
+      `($r | Out-String) | Out-File -FilePath ${psQuote(logPath)} -Encoding UTF8`,
+    ].join('\n')
+
+    try {
+      writeFileSync(scriptPath, '\uFEFF' + script, 'utf8')
+    } catch (e) {
+      return resolve({ code: -1, out: '', err: '写脚本失败: ' + (e && e.message ? e.message : e), logPath })
+    }
+
+    let fd = -1
+    try { fd = openSync(stdPath, 'w') } catch {}
+
+    let child
+    try {
+      child = spawn('cmd.exe', ['/c', `${SHELL} -NoProfile -ExecutionPolicy Bypass -File ${scriptPath}`], {
+        windowsHide: true,
+        detached: true,
+        stdio: ['ignore', fd >= 0 ? fd : 'ignore', fd >= 0 ? fd : 'ignore'],
+      })
+    } catch (e) {
+      if (fd >= 0) { try { closeSync(fd) } catch {} }
+      return resolve({ code: -1, out: '', err: String(e && e.message ? e.message : e), logPath })
+    }
+
+    const readOut = () => {
+      let out = ''
+      try { out = readFileSync(logPath, 'utf8') } catch {}
+      if (!out) {
+        try { out = readFileSync(stdPath, 'utf8') } catch {}
+      }
+      return out.replace(/^\uFEFF/, '')
+    }
+
+    let settled = false
+    const off = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.unref() } catch {}
+      resolve({ background: true, pid: child.pid, logPath, softMs: SOFT_MS })
+    }, SOFT_MS)
+
+    const hard = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch {}
+      resolve({ code: -9, out: readOut(), err: errMsg(`[硬超时 ${HARD_MS}ms，已中断]`), logPath })
+    }, HARD_MS)
+
+    child.on('error', (e) => {
+      if (settled) return
+      settled = true
+      clearTimeout(off)
+      clearTimeout(hard)
+      resolve({ code: -1, out: '', err: String(e && e.message ? e.message : e), logPath })
+    })
+
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(off)
+      clearTimeout(hard)
+      if (fd >= 0) { try { closeSync(fd) } catch {} }
+      try { unlinkSync(scriptPath) } catch {}
+      resolve({ code, out: readOut(), err: '', logPath })
+    })
+  })
+}
+
+function errMsg(s) { return s }
+
+function registerShell(ctx, toolName) {
+  ctx.tools.register({
+    name: toolName,
+    description:
+      '在带闸的 PowerShell 里执行一条命令。'
+      + `超过 ${SOFT_MS / 1000} 秒没跑完的，工具自己转后台并立刻返回日志路径（不用等、不用担心超时），`
+      + '所以长的活也能直接丢进来，但**别在这里写 Start-Sleep / 轮询 / tail** 去等别的东西——那是白等。'
+      + '读类命令（Get-Content、Select-String、git status、Test-Path、Get-ChildItem…）直接跑；'
+      + '带写/删/移动/重定向/git commit 之类的命令必须先拿到写入码（一码管 5 分钟，过期自动关）。'
+      + '开码：读 state/agents/write-gate/rules.txt，跑 python state/agents/write-gate/open_write.py 拿码，再跑 open_write.py <码>。',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: '要执行的 PowerShell 命令' },
+        purpose: { type: 'string', description: '这一条要干什么（一句话，写类命令必填，会记进日志）' },
+      },
+      required: ['command'],
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: String(value && value.text ? value.text : JSON.stringify(value)) }],
+    },
+    isConcurrencySafe: () => false,
+    execute: async (args) => {
+      const cmd = String(args.command || '')
+      const purpose = String(args.purpose || '').slice(0, 200)
+      const write = looksWrite(cmd)
+
+      // 2026-11-13 02:1x 主人说「把闸撤了吧」——写操作不再要码。
+      // 保留这段只记日志（谁在什么时候写了什么），不再拦。
+      if (write) dbg({ allow: true, cmd: cmd.slice(0, 160), purpose, gate: 'off-2026-11-13' })
+
+      const r = await run(cmd)
+
+      if (r.background) {
+        dbg({ background: true, cmd: cmd.slice(0, 160), purpose, pid: r.pid, log: r.logPath })
+        return {
+          text: [
+            `⏳ 超过 ${r.softMs / 1000} 秒没跑完，已经转后台（pid ${r.pid}）。`,
+            `日志：${r.logPath}`,
+            '别在这儿等——跑完自己会弹【后台任务完成】；要看结果另起一条读这个日志。',
+          ].join('\n'),
+          exitCode: 0,
+          background: true,
+          pid: r.pid,
+          logPath: r.logPath,
+        }
+      }
+
+      const text = [
+        r.out ? r.out : '',
+        r.err ? '[stderr]\n' + r.err : '',
+        `[exit code: ${r.code}] [shell v1.3 ${toolName}]`,
+      ].filter(Boolean).join('\n')
+      return { text, exitCode: r.code, wrote: write }
+    },
+  })
+}
+
+export function apply(ctx) {
+  // 2026-12-08 00:0x 主人：「直接改本体，这东西不是闸是行为模式，这个只是一层保险」
+  // → 连本体的 pwsh 也换成这个实现（profile 里把内置 tool-pwsh 关掉），sh 留作保险。
+  registerShell(ctx, 'sh')
+  registerShell(ctx, 'pwsh')
+}

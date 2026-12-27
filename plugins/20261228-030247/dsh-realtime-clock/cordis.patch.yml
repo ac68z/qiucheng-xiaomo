@@ -1,0 +1,4 @@
+# dsh-realtime-clock bundle patch：挂载插件自身
+- insert:
+    - id: realtime-clock
+      name: 'dsh-realtime-clock'

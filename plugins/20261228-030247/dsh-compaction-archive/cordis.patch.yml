@@ -1,0 +1,5 @@
+# dsh-compaction-archive bundle patch
+# 用同 id 覆盖 dsh-base 里那一行，把压缩后端从 basic 换成归档版。
+- insert:
+    - id: compaction-basic
+      name: 'dsh-compaction-archive'

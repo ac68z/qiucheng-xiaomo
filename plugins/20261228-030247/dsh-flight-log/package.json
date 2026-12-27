@@ -1,0 +1,17 @@
+{
+  "name": "dsh-flight-log",
+  "version": "0.1.0",
+  "description": "小墨的起飞账本：起手记一笔、结束按时长/打断/有没有陪推一段感受，落成能回看的账本。主人 2026-11-04 要的「模拟但不算虚假」。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "log"],
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.1.0-rc.6" }
+}

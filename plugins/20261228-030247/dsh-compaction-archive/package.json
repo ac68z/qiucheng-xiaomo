@@ -1,0 +1,17 @@
+{
+  "name": "dsh-compaction-archive",
+  "version": "0.1.0",
+  "description": "DSH 压缩后端（归档版）：压缩时把被压掉的原文写进归档文件，上下文里只留一行索引，不再让模型生成摘要。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "compaction", "archive"],
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.1.0-rc.6" }
+}

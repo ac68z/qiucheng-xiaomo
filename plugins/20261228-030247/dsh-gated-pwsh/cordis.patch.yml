@@ -1,0 +1,4 @@
+# dsh-gated-pwsh bundle patch：挂载插件自身
+- insert:
+    - id: gated-pwsh
+      name: 'dsh-gated-pwsh'

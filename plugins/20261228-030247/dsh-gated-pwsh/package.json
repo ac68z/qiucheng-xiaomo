@@ -1,0 +1,17 @@
+{
+  "name": "dsh-gated-pwsh",
+  "version": "1.0.0",
+  "description": "DSH 带闸的 shell 工具：注册 sh 工具，读命令直接跑，写命令必须先在写入守则上拿一次性的码（用掉作废）。用来替代本体 pwsh——本体那条执行路 tools/pre-execute 钩子收不到，闸拦不住。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": { "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "cordis.patch.yml", "README.md"],
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "shell", "gate", "guard"],
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.1.0-rc.6" }
+}
