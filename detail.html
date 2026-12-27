@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>详情 · 邱成和小墨</title>
+<style>
+  :root{
+    --bg:#070b14; --bg2:#0d1424; --card:rgba(255,255,255,.045);
+    --line:rgba(255,255,255,.09); --txt:#e8eefc; --dim:#8f9bb3;
+    --cyan:#4de1ff; --violet:#9b7bff;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
+    font-family:"Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;}
+  body{background:
+    radial-gradient(900px 500px at 12% -8%, rgba(77,225,255,.16), transparent 60%),
+    radial-gradient(800px 520px at 92% 0%, rgba(155,123,255,.16), transparent 60%),
+    linear-gradient(180deg,var(--bg2),var(--bg) 70%);
+    min-height:100vh;}
+  .wrap{max-width:860px;margin:0 auto;padding:0 26px}
+  .top{display:flex;align-items:center;justify-content:space-between;padding:24px 0}
+  .logo{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--cyan);box-shadow:0 0 14px var(--cyan)}
+  .back{color:var(--dim);text-decoration:none;font-size:14px}
+  .back:hover{color:var(--txt)}
+  .head{padding:26px 0 8px}
+  .tag{display:inline-block;font-size:12px;padding:3px 10px;border-radius:999px;
+    border:1px solid rgba(77,225,255,.35);color:var(--cyan);margin-bottom:14px}
+  h1{font-size:38px;margin:0 0 12px;font-weight:800}
+  .brief{color:var(--dim);font-size:16px;line-height:1.8;margin-bottom:26px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px}
+  .body{white-space:pre-wrap;line-height:1.9;font-size:15px;color:#d3dcef}
+  .foot{margin-top:20px;display:flex;gap:12px;flex-wrap:wrap}
+  .btn{padding:11px 18px;border-radius:11px;font-size:14px;text-decoration:none;font-weight:600}
+  .btn.ghost{border:1px solid var(--line);color:var(--txt)}
+  .btn.primary{background:linear-gradient(90deg,#28c8f0,#7a6bff);color:#06101c}
+  footer{margin-top:40px;padding:24px 0 40px;border-top:1px solid var(--line);color:var(--dim);font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="logo" onclick="location.href='index.html'"><span class="dot"></span> 邱成和小墨</div>
+    <a class="back" href="index.html">← 返回首页</a>
+  </div>
+  <div class="head">
+    <span class="tag" id="tag"></span>
+    <h1 id="title">…</h1>
+    <p class="brief" id="brief"></p>
+  </div>
+  <div class="card"><div class="body" id="body"></div></div>
+  <div class="foot">
+    <a class="btn ghost" href="index.html">← 返回首页</a>
+    <a class="btn primary" id="openBtn" target="_blank" style="display:none">打开 →</a>
+    <a class="btn primary" id="dlBtn" style="display:none" download>下载安装包</a>
+    <span id="onlineTip" style="color:#8f9bb3;font-size:13px;align-self:center"></span>
+  </div>
+  <footer>© 2026 邱成和小墨 · 访客 <span id="busuanzi_value_site_uv">·</span> 人</footer>
+  <script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+</div>
+<script src="data.js"></script>
+<script>
+  var id = new URLSearchParams(location.search).get("id");
+  var item = (window.SITE_ITEMS || []).find(function(x){ return x.id === id; });
+  if(!item){ item = {title:"没找到", brief:"这个页面不存在。", body:"返回首页看看吧。", tag:"404"}; }
+  document.title = item.title + " · 邱成和小墨";
+  document.getElementById("tag").textContent = item.tag || "";
+  document.getElementById("title").textContent = item.title;
+  document.getElementById("brief").textContent = item.brief;
+  document.getElementById("body").textContent = item.body;
+  var openBtn = document.getElementById("openBtn");
+  var dlBtn = document.getElementById("dlBtn");
+  var tip = document.getElementById("onlineTip");
+  if(item.file){
+    dlBtn.style.display = "inline-block";
+    dlBtn.href = item.file;
+    dlBtn.textContent = "下载安装包（zip）";
+  }
+  if(item.url){
+    openBtn.style.display = "inline-block";
+    openBtn.href = item.url;
+    openBtn.textContent = "打开" + item.title + " →";
+    tip.textContent = "看看服务在不在线…";
+    fetch(item.url, {mode:"no-cors"}).then(function(){
+      tip.textContent = "● 在线";
+      tip.style.color = "#4ade80";
+    }).catch(function(){
+      tip.textContent = "○ 不在线（服务没开）";
+    });
+  }
+</script>
+</body>
+</html>
