@@ -654,6 +654,32 @@ def single_instance_check():
         return False
 
 
+MUTEX_NAME = "Local\\XiaomoHanziZhuanYingSingleInstance"
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+_k32.CreateMutexW.restype = ctypes.c_void_p
+_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+_k32.CloseHandle.restype = wt.BOOL
+_mutex_handle = None
+
+
+def single_instance_acquire():
+    """用命名互斥量保证只能开一个（即便上一个实例还没监听端口）。"""
+    global _mutex_handle
+    try:
+        h = _k32.CreateMutexW(None, False, MUTEX_NAME)
+        err = ctypes.get_last_error()
+        if not h:
+            return True
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            _k32.CloseHandle(h)
+            return False
+        _mutex_handle = h
+        return True
+    except Exception:
+        return True
+
+
 def listen(app):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -677,6 +703,9 @@ def listen(app):
 
 if __name__ == "__main__":
     if single_instance_check():
+        sys.exit(0)
+    if not single_instance_acquire():
+        single_instance_check()
         sys.exit(0)
     app = App()
     threading.Thread(target=listen, args=(app,), daemon=True).start()
