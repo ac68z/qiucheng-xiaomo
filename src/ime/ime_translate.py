@@ -123,6 +123,86 @@ def send_ctrl_v():
     user32.keybd_event(0x11, 0, 2, 0)
 
 
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+user32.OpenClipboard.restype = wt.BOOL
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardData.restype = ctypes.c_void_p
+user32.SetClipboardData.argtypes = [wt.UINT, ctypes.c_void_p]
+user32.SetClipboardData.restype = ctypes.c_void_p
+user32.EmptyClipboard.restype = wt.BOOL
+user32.CloseClipboard.restype = wt.BOOL
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+kernel32.GlobalUnlock.restype = wt.BOOL
+kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+kernel32.GlobalFree.restype = ctypes.c_void_p
+
+
+def _open_clip(retries=25):
+    for _ in range(retries):
+        try:
+            if user32.OpenClipboard(None):
+                return True
+        except Exception:
+            return False
+        time.sleep(0.02)
+    return False
+
+
+def clip_get_text():
+    try:
+        if not _open_clip():
+            return None
+        try:
+            h = user32.GetClipboardData(CF_UNICODETEXT)
+            if not h:
+                return None
+            p = kernel32.GlobalLock(h)
+            if not p:
+                return None
+            try:
+                return ctypes.wstring_at(p)
+            finally:
+                kernel32.GlobalUnlock(h)
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return None
+
+
+def clip_set_text(text):
+    try:
+        data = ctypes.create_unicode_buffer(text)
+        if not _open_clip():
+            return False
+        try:
+            user32.EmptyClipboard()
+            h = kernel32.GlobalAlloc(GMEM_MOVEABLE, ctypes.sizeof(data))
+            if not h:
+                return False
+            p = kernel32.GlobalLock(h)
+            if not p:
+                kernel32.GlobalFree(h)
+                return False
+            try:
+                ctypes.memmove(p, data, ctypes.sizeof(data))
+            finally:
+                kernel32.GlobalUnlock(h)
+            if not user32.SetClipboardData(CF_UNICODETEXT, h):
+                kernel32.GlobalFree(h)
+                return False
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
 class App:
     def __init__(self):
         self.root = tk.Tk()
@@ -203,6 +283,8 @@ class App:
         self.top = None
         self.anchor = None
         self._mouse_was_down = False
+        self.await_send = False
+        self._enter_down = False
         self.uia = self._start_uia()
         self.uia_lock = threading.Lock()
         for wdg in (f, self.hint, self.out):
@@ -331,7 +413,51 @@ class App:
             self._mouse_was_down = down
         except Exception:
             pass
+        try:
+            if self.await_send:
+                st = user32.GetAsyncKeyState(0x0D)
+                pressed_e = bool(st & 1) or (bool(st & 0x8000) and not self._enter_down)
+                self._enter_down = bool(st & 0x8000)
+                if pressed_e:
+                    fg2 = user32.GetForegroundWindow()
+                    self.dbg("enter pressed st=%s fg=%s prev=%s" % (st, fg2, self.prev))
+                    if fg2 and fg2 == self.prev and not same_process(fg2):
+                        self.await_send = False
+                        self.root.after(220, self.refocus_box)
+        except Exception:
+            pass
         self.root.after(40, self.watch_focus)
+
+    def refocus_box(self):
+        try:
+            self.dbg("refocus state=%s" % self.root.state())
+            if self.root.state() == "withdrawn":
+                self.show()
+            else:
+                threading.Thread(target=self._activate_self, daemon=True).start()
+        except Exception:
+            pass
+
+    def _activate_self(self):
+        try:
+            for _ in range(10):
+                try:
+                    force_foreground(self.top)
+                except Exception:
+                    pass
+                if user32.GetForegroundWindow() == self.top:
+                    break
+                try:
+                    user32.keybd_event(0x12, 0, 0, 0)
+                    user32.SetForegroundWindow(self.top)
+                    user32.keybd_event(0x12, 0, 2, 0)
+                except Exception:
+                    pass
+                time.sleep(0.08)
+            self.dbg("activate fg=%s top=%s" % (user32.GetForegroundWindow(), self.top))
+            self.q.put(("focus_entry", None))
+        except Exception:
+            pass
 
     def show(self):
         self.prev = user32.GetForegroundWindow()
@@ -402,6 +528,19 @@ class App:
                 kind, val = self.q.get_nowait()
                 if kind == "show":
                     self.show()
+                elif kind == "await":
+                    self.await_send = True
+                    self._enter_down = False
+                    try:
+                        user32.GetAsyncKeyState(0x0D)
+                    except Exception:
+                        pass
+                elif kind == "focus_entry":
+                    try:
+                        self.entry.focus_force()
+                        self.place_window()
+                    except Exception:
+                        pass
                 elif kind == "quit":
                     self.quit_app()
                 elif kind == "preview":
@@ -457,33 +596,52 @@ class App:
             self.q.put(("err", str(ex)))
 
     def insert_text(self, out):
-        old_clip = None
+        old_clip = clip_get_text()
+        clip_set_text(out)
+        h = self.prev
+        # 不关窗：把小窗留在原地，焦点还给 QQ（再按一次回车就能在 QQ 发出）
         try:
-            old_clip = self.root.clipboard_get()
-        except Exception:
-            old_clip = None
-        try:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(out)
-            self.root.update()
+            self.entry.delete(0, "end")
+            self.last_text = ""
+            self.result = ""
+            self.result_for = ""
+            self.out.config(text="")
+            self.gen += 1
+            self.place_window()
         except Exception:
             pass
-        self.hide()
-        time.sleep(0.12)
-        h = self.prev
-        if h:
-            user32.ShowWindow(h, 9)
-            user32.SetForegroundWindow(h)
+        threading.Thread(target=self._deliver, args=(out, old_clip, h), daemon=True).start()
+        self.dbg("insert h=%s oldclip=%s" % (h, (old_clip or "")[:20]))
+
+    def _deliver(self, out, old_clip, h):
+        try:
             time.sleep(0.15)
-        send_ctrl_v()
-        if old_clip is not None:
-            time.sleep(0.12)
-            try:
-                self.root.clipboard_clear()
-                self.root.clipboard_append(old_clip)
-                self.root.update()
-            except Exception:
-                pass
+            self.dbg("deliver h=%s" % h)
+            if h:
+                for _ in range(10):
+                    try:
+                        force_foreground(h)
+                    except Exception:
+                        pass
+                    if user32.GetForegroundWindow() == h:
+                        break
+                    try:
+                        user32.keybd_event(0x12, 0, 0, 0)
+                        user32.SetForegroundWindow(h)
+                        user32.keybd_event(0x12, 0, 2, 0)
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+                time.sleep(0.2)
+            self.dbg("deliver fg=%s h=%s" % (user32.GetForegroundWindow(), h))
+            send_ctrl_v()
+            self.q.put(("await", None))
+            self.dbg("await armed")
+            time.sleep(0.5)
+            if old_clip is not None and clip_get_text() == out:
+                clip_set_text(old_clip)
+        except Exception as ex:
+            self.dbg("deliver err %s" % ex)
 
 
 def single_instance_check():
